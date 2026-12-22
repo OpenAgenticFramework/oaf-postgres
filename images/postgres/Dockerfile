@@ -13,6 +13,10 @@
 FROM postgres:16-bookworm
 
 ARG PGVECTOR_VERSION=v0.8.1
+# The commit that tag pointed at when this was pinned. A git tag is a mutable pointer: whoever can
+# move it can change what we compile into the database image, and `--depth 1 --branch <tag>` would
+# fetch whatever it points at today. Verified after the clone, before anything is built.
+ARG PGVECTOR_COMMIT=778dacf20c07caf904557a88705142631818d8cb
 
 # Build dependencies are installed, used and purged in ONE layer: a later `apt-get purge` in its
 # own layer leaves the compiler in the image's history and in its advisory count.
@@ -26,6 +30,8 @@ RUN set -eux; \
     git clone --branch "${PGVECTOR_VERSION}" --depth 1 \
         https://github.com/pgvector/pgvector.git /tmp/pgvector; \
     cd /tmp/pgvector; \
+    test "$(git rev-parse HEAD)" = "${PGVECTOR_COMMIT}" \
+      || { echo "pgvector ${PGVECTOR_VERSION} is $(git rev-parse HEAD), not ${PGVECTOR_COMMIT}: the tag moved" >&2; exit 1; }; \
     # OPTFLAGS="" because -march=native would tie the image to this builder's CPU.
     make OPTFLAGS=""; \
     make install; \
