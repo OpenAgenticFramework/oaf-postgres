@@ -1,0 +1,111 @@
+name: Image
+# The database image: PostgreSQL with pgvector, built on a base somebody patches.
+#
+# Built and proven on every pull request. Pushed BY DIGEST to the organisation's GHCR only on a
+# push to main, so the glue release.yaml can pin the digest of any merged commit.
+#
+# No workflow_dispatch: this workflow publishes, and a dispatch must not be able to publish.
+#
+# It authenticates with the built-in GITHUB_TOKEN rather than a GHCR_TOKEN secret, which is how
+# oaf-box does it. Deliberate, and the reason is worth keeping: this repository was created with no
+# secrets of its own, and a publish that needs a secret somebody has to add first fails on the
+# first merge with an error about credentials rather than about the image. GITHUB_TOKEN plus
+# `packages: write` is scoped to this repository's own package, which is all this needs.
+
+on:
+  pull_request:
+    branches: [ main ]
+    types: [ opened, synchronize, reopened, ready_for_review, converted_to_draft ]
+  push:
+    branches: [ main ]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: image-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/openagenticframework/oaf-postgres
+      # Read by scripts/self_test.sh. Each is an assertion about the BASE, so changing one is a
+      # decision about what existing installations have to do, not a version bump -- see the
+      # glibc note in the self-test.
+      PGVECTOR_VERSION_EXPECTED: "0.8.1"
+      PG_MAJOR_EXPECTED: "16"
+      GLIBC_EXPECTED: "2.36"
+      # Pinned by digest: a scanner is a thing that decides whether we ship, so it is pinned like
+      # anything else we run.
+      TRIVY: aquasec/trivy:0.77.0
+    steps:
+      - uses: actions/checkout@v4
+
+      # Fast, and it guards the thing that decides whether the image ships.
+      - name: the comparison's own tests
+        run: python3 -I -m unittest discover -s tests -q
+
+      - name: build
+        run: |
+          set -euxo pipefail
+          docker build --pull \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            -t "$IMAGE:${GITHUB_SHA}" images/postgres
+
+      # Before the scan and before any push: a build that succeeded proves the compiler ran, not
+      # that `CREATE EXTENSION vector` works. Finding that out after a push means a digest nobody
+      # should use.
+      - name: self-test
+        run: ./scripts/self_test.sh "$IMAGE:${GITHUB_SHA}"
+
+      # The whole reason this repository exists is that the image we used to pin stopped being
+      # rebuilt. So a rise in the critical count is the regression to catch, and it is one that
+      # reports nothing unless something asks.
+      - name: count criticals against the baseline
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d)
+          docker save "$IMAGE:${GITHUB_SHA}" -o "$work/image.tar"
+          docker run --rm -v "$work:/scan:ro" "$TRIVY" image \
+            --scanners vuln --severity CRITICAL --format json \
+            --timeout 20m --input /scan/image.tar > "$work/report.json"
+          python3 -I scripts/check_criticals.py "$work/report.json" security/image-baseline.json
+          rm -rf "$work"
+
+      - name: log in to ghcr
+        if: github.event_name == 'push'
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: push by digest
+        id: push
+        if: github.event_name == 'push'
+        run: |
+          set -euo pipefail
+          docker push "$IMAGE:${GITHUB_SHA}"
+          digest=$(docker image inspect --format '{{index .RepoDigests 0}}' "$IMAGE:${GITHUB_SHA}" | cut -d@ -f2)
+          # A tag is a pointer somebody can move; the digest is the thing the release pins. Checked
+          # rather than assumed, because a malformed digest in a release manifest fails later and
+          # further away.
+          printf '%s' "$digest" | grep -qxE 'sha256:[0-9a-f]{64}'
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "pushed $IMAGE@$digest"
+
+      - name: say what to pin
+        if: github.event_name == 'push'
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          printf '### Pin this in the glue `release.yaml`\n\n```\nimage: %s@%s\n```\n' \
+            "$IMAGE" "$DIGEST" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: clean up
+        if: always()
+        run: |
+          docker logout ghcr.io || true
+          docker image rm -f "$IMAGE:${GITHUB_SHA}" || true
