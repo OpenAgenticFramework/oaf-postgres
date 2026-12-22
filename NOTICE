@@ -1,0 +1,10 @@
+oaf-postgres
+Copyright 2026 AInvirion - Xpertians
+
+This product includes software developed at AInvirion.
+
+This image is built FROM the official `postgres` image (PostgreSQL Global
+Development Group, PostgreSQL Licence) and installs pgvector
+(https://github.com/pgvector/pgvector, PostgreSQL Licence). Neither is
+vendored into this repository; both are fetched at build time and are governed
+by their own licences, not by this one.
