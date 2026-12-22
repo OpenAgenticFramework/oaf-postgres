@@ -1,0 +1,9 @@
+{
+  "_why": "Accepted critical advisories, by id, with the reason each is accepted. A COUNT was not enough: with an allowance of four, one advisory being fixed and a different one appearing leaves the count at four and the new one passes in silence. Equal totals hide a swap, so the set is the thing compared.",
+  "critical": {
+    "CVE-2023-45853": "zlib1g. No fixed version published by Debian for any suite, so no rebuild on any base removes it.",
+    "CVE-2025-68121": "Go standard library compiled into gosu 1.20 (go1.24.6). Upstream fixes this by shipping a gosu built on a newer Go; we would only clear it by replacing gosu, which is larger than this image. gosu drops privileges once at container start and execs postgres: not network-facing and not long-lived.",
+    "CVE-2025-7458": "libsqlite3-0. No fixed version published by Debian for any suite.",
+    "CVE-2026-6653": "libxml2. No fixed version published by Debian for any suite."
+  }
+}
