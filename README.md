@@ -1,77 +1,86 @@
 # oaf-postgres
 
-PostgreSQL 16 with the [pgvector](https://github.com/pgvector/pgvector) extension, built on a base
-that somebody patches.
+PostgreSQL 16 with [pgvector](https://github.com/pgvector/pgvector), built and published by this
+project.
 
-## Why this exists
+## Why this repository exists
 
-OpenAgenticFramework's release pinned `pgvector/pgvector:0.8.0-pg16`, a convenience image published
-by the extension's own project. It is not rebuilt against current Debian, and it was the worst image
-in the release by both measures. Measured 2026-12-21, one scanner and one advisory database
+OpenAgenticFramework needs a Postgres image with pgvector in it. It used to pin
+`pgvector/pgvector:0.8.0-pg16`, a convenience image published by the extension's project. That image
+is not rebuilt against current Debian, so we could not get security fixes into it and could not ask
+anyone to.
+
+Building it ourselves means we control the base, we can rebuild when a fix is published, and the
+advisory count is ours to answer for. Measured 2026-12-21, one scanner and one advisory database
 throughout:
 
-| image | CRITICAL+HIGH | critical | of those, no fix published anywhere |
-|---|---|---|---|
-| `pgvector/pgvector:0.8.0-pg16` | 143 | 13 | — |
-| `pgvector/pgvector:0.8.1-pg16` — the newest tag | 101 | 10 | 3 |
-| **this image** | **69** | **4** | **3** |
+| image | CRITICAL+HIGH | critical |
+|---|---|---|
+| `pgvector/pgvector:0.8.0-pg16` | 143 | 13 |
+| `pgvector/pgvector:0.8.1-pg16` — their newest tag | 101 | 10 |
+| this image | 69 | 4 |
 
-The middle row is the whole of what a pin can buy: 0.8.1 is the newest tag and still carries ten.
-That points at the image rather than at the pin.
-
-**This image scores exactly what its base scores**, so the pgvector build adds nothing. Three of the
-four criticals have no published fix on any base, and the fourth is the Go standard library compiled
-into `gosu`, which upstream fixes by shipping a gosu built on a newer Go. So four is close to the
-floor, and the part that matters is not the one-time drop: the official `postgres` image is rebuilt
-regularly, so the count goes **down** on its own, which is the thing the old pin had stopped doing.
+The four remaining criticals are all in the base and none has a fix we can apply: three have no
+published Debian fix for any suite, and the fourth is the Go standard library compiled into `gosu`,
+which upstream fixes by rebuilding it. The base image is rebuilt regularly, so rebuilding this one
+picks those fixes up.
 
 Background: [OpenAgenticFramework#191](https://github.com/OpenAgenticFramework/OpenAgenticFramework/issues/191).
 
 ## Why `-bookworm` and not the default tag
 
 `postgres:16` is now Debian 13, which moves **glibc from 2.36 to 2.41**. Collation ordering is a
-glibc property, so that base would require `REINDEX` on collation-dependent indexes in every
-existing installation. It gets to 2 criticals instead of 4, and it is a migration rather than a
-patch.
+glibc property, so that base requires `REINDEX` on collation-dependent indexes in every existing
+installation. It carries 2 criticals instead of 4; the difference is a migration, not a patch.
 
 `postgres:16-bookworm` keeps glibc at 2.36, so an existing `pgdata` volume and its indexes are read
-unchanged. `scripts/self_test.sh` **asserts the glibc version**, so moving to a base with a
-different one fails the build rather than happening quietly. If that move is ever wanted, change
-`GLIBC_EXPECTED` in the workflow in the same commit and put the migration in the pull request.
+unchanged. `scripts/self_test.sh` asserts the glibc version, so changing to a base with a different
+one fails the build. To make that move, change `GLIBC_EXPECTED` in the workflow in the same commit
+and put the migration in the pull request.
 
-## What is checked, and when
+## What is checked
 
-Every pull request builds the image and then proves it, in this order, before anything is published:
+Every pull request builds the image, then runs, in this order:
 
-- **`scripts/self_test.sh`** runs the built image. `CREATE EXTENSION vector` must succeed and report
-  the expected version, a real distance query must return the right row, an `hnsw` index must build,
-  the server major and the glibc version must be what we expect, and **no build toolchain may remain
-  in the final image**. A `docker build` that succeeds proves the compiler ran; it does not prove the
-  extension works, and that failure would otherwise surface at bootstrap on somebody's installation.
-- **`scripts/check_criticals.py`** compares the image's distinct critical advisories against
-  `security/image-baseline.json` and fails when the count is worse. A count that nothing compares is
-  a count nobody reads. It reports "could not look" as its own status rather than as a pass.
+- **`scripts/self_test.sh`** against the built image: `CREATE EXTENSION vector` succeeds and reports
+  the expected version, a distance query returns the right row, an `hnsw` index builds, the server
+  major and glibc versions are as expected, and no build toolchain remains in the final image. A
+  successful `docker build` proves the compiler ran, not that the extension works.
+- **`scripts/check_criticals.py`** compares the image's critical advisories against
+  `security/image-baseline.json`, which lists the accepted advisory ids and the reason for each. The
+  run fails on any critical that is not in that list.
 
 ## Publishing
 
-A push to `main` pushes the image **by digest** to `ghcr.io/openagenticframework/oaf-postgres`.
-Nowhere else. There is no `workflow_dispatch`: this workflow publishes, and a dispatch must not be
-able to publish.
+A push to `main` pushes the image **by digest** to `ghcr.io/openagenticframework/oaf-postgres`. The
+job summary prints the line to paste into the framework's `release.yaml`. Pin the digest, not the
+tag.
 
-The job's summary prints the line to paste into the glue `release.yaml`. Pin the **digest**, never
-the tag.
+There is no `workflow_dispatch`, and `packages: write` is held only by the publish job, which runs
+only on a push to `main`.
 
-## Updating the extension
+## Updating
 
-Bump `PGVECTOR_VERSION` in `images/postgres/Dockerfile` and `PGVECTOR_VERSION_EXPECTED` in the
-workflow, in the same commit. The self-test fails if they disagree.
+Bump `PGVECTOR_VERSION` and `PGVECTOR_COMMIT` in `images/postgres/Dockerfile` and
+`PGVECTOR_VERSION_EXPECTED` in the workflow, in the same commit. Get the commit with
+`git ls-remote https://github.com/pgvector/pgvector.git refs/tags/<tag>`. The self-test fails if the
+version and the expectation disagree.
 
-Note that a newer image does **not** upgrade the extension inside a database that already exists —
+A newer image does not upgrade the extension inside a database that already exists:
 `pg_extension.extversion` stays where bootstrap left it until something runs
-`ALTER EXTENSION vector UPDATE`. That belongs to the bootstrap, and is tracked in
+`ALTER EXTENSION vector UPDATE`. That belongs to the bootstrap and is tracked in
 [oaf-api#163](https://github.com/OpenAgenticFramework/oaf-api/issues/163).
+
+## Development
+
+| What | Command |
+|---|---|
+| Build | `docker build -t oaf-postgres:local images/postgres` |
+| Self-test | `PGVECTOR_VERSION_EXPECTED=0.8.1 PG_MAJOR_EXPECTED=16 GLIBC_EXPECTED=2.36 ./scripts/self_test.sh oaf-postgres:local` |
+| Tests for the advisory check | `python3 -I -m unittest discover -s tests -q` |
+| Everything CI runs | `TRIVY=<pinned ref from the workflow> ./scripts/build_and_prove.sh oaf-postgres:local` |
 
 ## Licence
 
-Apache-2.0 — see `LICENSE`. The base image and pgvector are fetched at build time, are not vendored
-here, and are governed by their own licences; see `NOTICE`.
+Apache-2.0 — see [LICENSE](LICENSE). The base image and pgvector are fetched at build time, are not
+vendored here, and are governed by their own licences; see [NOTICE](NOTICE).
